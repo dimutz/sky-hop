@@ -1,15 +1,27 @@
 import pygame
-import random
 
-reward1 = "features/final_reward.png"
-height = 500
+import config as cfg
+
+REWARD_SIZE = (35, 35)
+
+_reward_image = None
+
+
+def _get_reward_image():
+    # The image is loaded from disk once and shared by all rewards
+    # (previously every reward re-read and re-scaled the PNG).
+    global _reward_image
+    if _reward_image is None:
+        image = pygame.image.load(cfg.REWARD_IMAGE).convert_alpha()
+        _reward_image = pygame.transform.smoothscale(image, REWARD_SIZE)
+    return _reward_image
 
 
 class Reward:
+    """A collectible that sits centered on top of a platform and moves with it."""
 
     def __init__(self, platform):
-        self.image = pygame.image.load(reward1)
-        self.image = pygame.transform.smoothscale(self.image, (35, 35))
+        self.image = _get_reward_image()
         self.width, self.height = self.image.get_size()
         self.platform = platform
         self.update_position()
@@ -19,49 +31,34 @@ class Reward:
         self.y = self.platform.rect.y - self.height
 
     def is_collected(self, character):
-        # Check if character touches reward
         return (
-                self.x < character.x + character.width and
-                self.x + self.width > character.x and
-                self.y < character.y + character.height and
-                self.y + self.height > character.y
+            self.x < character.x + character.width and
+            self.x + self.width > character.x and
+            self.y < character.y + character.height and
+            self.y + self.height > character.y
         )
+
+    def is_out_of_screen(self, screen_height):
+        return self.y + self.height >= screen_height
 
     def draw(self, screen):
         screen.blit(self.image, (self.x, self.y))
 
-    def is_out_of_screen(self, screen_height):
-        # Check if reward is out of screen
-        return self.y + self.height >= screen_height
 
-
-def generate_rewards(platforms, rewards, character, min_distance=200, max_attempts=5):
+def generate_rewards(platforms, rewards, character, min_distance=200):
+    """Adds rewards on platforms above the character, keeping them apart from each other."""
     for platform in platforms:
-        valid_position = False
-        attempts = 0
-        while not valid_position and attempts < max_attempts:
-            x = platform.rect.x + random.randint(0, platform.rect.width - 50)
-            y = platform.rect.y - 50  # Reward's vertical position
+        candidate = Reward(platform)
 
-            # Check if reward is too low compared to the character's position
-            if y > character.y + character.height:
-                valid_position = False
-                break
+        # Skip platforms below the character
+        if candidate.y > character.y + character.height:
+            continue
 
-            # Check distance between rewards
-            valid_position = True
-            for reward in rewards:
-                if abs(reward.x - x) < min_distance and abs(reward.y - y) < min_distance:
-                    valid_position = False
-                    break
+        # Keep a minimum distance between rewards
+        if any(abs(r.x - candidate.x) < min_distance and abs(r.y - candidate.y) < min_distance
+               for r in rewards):
+            continue
 
-            attempts += 1  # Increase attempts
-
-        # If `max_attempts` can not find valid position, stop
-        if valid_position:
-            reward = Reward(platform)
-            reward.x = x
-            reward.y = y
-            rewards.append(reward)
+        rewards.append(candidate)
 
     return rewards

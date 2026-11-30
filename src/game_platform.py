@@ -1,103 +1,117 @@
-import pygame
 import random
+
+import pygame
+
+import config as cfg
+from character import SPEED_X, jump_air_time, max_jump_height
 
 PLATFORM_WIDTH = 60
 PLATFORM_HEIGHT = 10
-MIN_VERTICAL_SPACING = 60  # Minimum vertical distance between platforms
-MIN_HORIZONTAL_SPACING = 60  # Minimum horizontal distance between platforms
-BROWN = (139, 69, 19)
+MIN_VERTICAL_SPACING = 60  # Minimum vertical distance between consecutive path platforms
+# Maximum vertical distance between consecutive path platforms: a safety margin
+# below the character's real jump height.
+MAX_VERTICAL_SPACING = int(max_jump_height() * 0.75)
+# Fraction of the horizontal distance the character can cover during a jump
+# (with the arrow keys, the slower control) that platforms are allowed to use.
+HORIZONTAL_REACH_MARGIN = 0.7
+EXTRA_PLATFORM_CHANCE = 0.6  # Chance of an extra platform next to each path platform
+MIN_GAP_BETWEEN_NEIGHBOURS = 40  # Horizontal gap between platforms at similar heights
 
 
 # Platform class: Represents individual platforms in the game
 class Platform:
     def __init__(self, x, y):
-        # Define the platform's rectangle and color
         self.image = pygame.Surface((PLATFORM_WIDTH, PLATFORM_HEIGHT))
-        self.image.fill(BROWN)
+        self.image.fill(cfg.BROWN)
         self.rect = self.image.get_rect(topleft=(x, y))
         self.is_jumped_on = False
 
-    # Draw the platform as a rectangle
     def draw(self, screen):
         screen.blit(self.image, self.rect)
 
     def jumped_on_platform(self):
-        # Mark platform as jumped on
         self.is_jumped_on = True
 
     def reset(self):
-        # Reset platform so it can be jumped on again
         self.is_jumped_on = False
 
 
-# Function to create an initial platform at the bottom center of the screen
-def create_initial_platform(screen_width, screen_height):
-    x = screen_width // 2 - PLATFORM_WIDTH // 2
-    y = screen_height - PLATFORM_HEIGHT - 100
-    return Platform(x, y)
+def horizontal_reach(vertical_gap):
+    """How far sideways (in px) a platform `vertical_gap` px higher can safely be."""
+    return int(SPEED_X * jump_air_time(vertical_gap) * HORIZONTAL_REACH_MARGIN)
 
 
-# Function to generate initial platforms at the start of the game
-def generate_initial_platforms(platforms, num_platforms, screen_width, screen_height):
-    # Random horizontal and vertical position for each platform
-    for i in range(num_platforms):
-        valid_position = False
-        attempts = 0
+def _random_x_within_reach(target, vertical_gap, screen_width):
+    reach = horizontal_reach(vertical_gap)
+    min_x = max(0, target.rect.x - reach)
+    max_x = min(screen_width - PLATFORM_WIDTH, target.rect.x + reach)
+    return random.randint(min_x, max_x)
 
-        while not valid_position and attempts < 100:
-            # Generate random coordinates for the platform
-            x = random.randint(0, screen_width - PLATFORM_WIDTH)
-            y = random.randint(screen_height // 4, screen_height - 100)
 
-            # Check the distance from other platforms
-            valid_position = True
-            for platform in platforms:
-                if abs(y - platform.rect.y) < MIN_VERTICAL_SPACING or \
-                        abs(x - platform.rect.x) < MIN_HORIZONTAL_SPACING:
-                    valid_position = False
-                    break
+def _overlaps_neighbour(x, y, platforms):
+    """True if a platform at (x, y) would touch or crowd one at a similar height."""
+    return any(
+        abs(y - p.rect.y) < MIN_VERTICAL_SPACING // 2 and
+        abs(x - p.rect.x) < PLATFORM_WIDTH + MIN_GAP_BETWEEN_NEIGHBOURS
+        for p in platforms
+    )
 
-            attempts += 1
 
-            # If valid, create the platform
-            if valid_position:
+def _add_next_step(platforms, previous, screen_width):
+    """Adds the next path platform above `previous` (and maybe an extra one).
+
+    Reachability is guaranteed from *every* platform:
+    - the path platform is within jump range of the previous path platform;
+    - an extra platform lies between the two path platforms in height and
+      within jump range of the new path platform, so landing on it never
+      leads to a dead end.
+    The horizontal range comes from the real jump physics and covers most of
+    the screen width, so platforms are spread out instead of forming a column.
+    Returns the new path platform.
+    """
+    gap = random.randint(MIN_VERTICAL_SPACING, MAX_VERTICAL_SPACING)
+    path_platform = Platform(_random_x_within_reach(previous, gap, screen_width), previous.rect.y - gap)
+    platforms.append(path_platform)
+
+    if random.random() < EXTRA_PLATFORM_CHANCE:
+        for _ in range(20):
+            y = random.randint(path_platform.rect.y + MIN_VERTICAL_SPACING // 3,
+                               previous.rect.y - MIN_VERTICAL_SPACING // 2)
+            x = _random_x_within_reach(path_platform, y - path_platform.rect.y, screen_width)
+            if not _overlaps_neighbour(x, y, platforms):
                 platforms.append(Platform(x, y))
+                break
 
-        if attempts >= 100:
-            break
-
-    return platforms
+    return path_platform
 
 
-# Function to update platform positions and add/remove platforms as needed
-def update_platforms(platforms, screen_width, screen_height):
+def _fill_above(platforms, path_top, screen_width):
+    """Continues the path until it goes past the top of the screen. Returns the new path top."""
+    while path_top.rect.y > 0:
+        path_top = _add_next_step(platforms, path_top, screen_width)
+    return path_top
 
-    # Remove platforms that move out of the screen
-    platforms = [platform for platform in platforms if platform.rect.top < screen_height]
 
-    # Add new platforms until there are at least 6 on the screen
-    while len(platforms) < 6:
-        valid_position = False
-        attempts = 0
-        max_attempts = 200  # Limit attempts to prevent infinite loops
+class PlatformGenerator:
+    """Keeps the platforms of one game: removes those that left the screen and
+    generates new ones above it, always continuing from the top of the path."""
 
-        while not valid_position and attempts < max_attempts:
-            x = random.randint(0, screen_width - PLATFORM_WIDTH)
-            y = random.randint(-50, -10)
+    def __init__(self, screen_width, screen_height):
+        self.screen_width = screen_width
+        self.screen_height = screen_height
+        self.path_top = None
 
-            new_platform = Platform(x, y)
+    # Creates the initial platform (bottom center) and fills the screen above it
+    def create_initial_platforms(self):
+        x = self.screen_width // 2 - PLATFORM_WIDTH // 2
+        y = self.screen_height - PLATFORM_HEIGHT - 100
+        initial_platform = Platform(x, y)
+        platforms = [initial_platform]
+        self.path_top = _fill_above(platforms, initial_platform, self.screen_width)
+        return initial_platform, platforms
 
-            # Conditions for valid positions
-            valid_position = all(
-                abs(y - p.rect.y) >= MIN_VERTICAL_SPACING and
-                abs(x - p.rect.x) >= MIN_HORIZONTAL_SPACING
-                for p in platforms
-            )
-            attempts += 1
-
-        if valid_position:
-            platforms.append(new_platform)
-        else:
-            break
-
-    return platforms
+    # Removes platforms that left the screen and continues the path above it
+    def update(self, platforms):
+        platforms = [platform for platform in platforms if platform.rect.top < self.screen_height]
+        self.path_top = _fill_above(platforms, self.path_top, self.screen_width)
+        return platforms
